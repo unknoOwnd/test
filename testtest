@@ -1,0 +1,827 @@
+Memoir-as-a-Service — Technical Blueprint + Local Dev Scaffold
+Last updated: 26 Oct 2025
+1) Quick start — running locally (Mac/Linux/Windows WSL)
+Step 1: Create project folder
+mkdir memoir-service && cd memoir-service
+Step 2: Initialize Git repository
+git init
+This creates a hidden .git folder where Git tracks all your files and commits. You can later connect it to GitHub or GitLab:
+git remote add origin https://github.com/<yourname>/memoir-service.git
+Step 3: Directory structure
+.
+├── api/
+│   ├── main.py
+│   ├── models.py
+│   └── schemas.py
+├── worker/
+│   ├── tasks.py
+│   └── celery_app.py
+├── Dockerfile
+├── docker-compose.yml
+├── requirements.txt
+└── README.md
+Step 4: Create files
+api/main.py
+from fastapi import FastAPI, UploadFile, Form
+from pydantic import BaseModel
+import uuid
+
+app = FastAPI()
+
+@app.get("/")
+def root():
+    return {"status": "ok", "message": "Memoir API running"}
+
+@app.post("/v1/projects")
+def create_project(title: str = Form(...)):
+    pid = str(uuid.uuid4())
+    return {"project_id": pid, "status": "created"}
+worker/celery_app.py
+from celery import Celery
+
+celery_app = Celery(
+    'memoir',
+    broker='redis://redis:6379/0',
+    backend='redis://redis:6379/1'
+)
+
+celery_app.conf.task_routes = {
+    'worker.tasks.*': {'queue': 'default'}
+}
+worker/tasks.py
+from .celery_app import celery_app
+
+@celery_app.task
+def hello():
+    print("Worker active! 🎉")
+    return "ok"
+requirements.txt
+fastapi==0.115.0
+uvicorn==0.30.0
+celery==5.3.6
+redis==5.0.1
+boto3==1.34.0
+psycopg2-binary==2.9.9
+weasyprint==62.0
+Dockerfile
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY . .
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8080"]
+docker-compose.yml
+version: '3.9'
+services:
+  api:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - .:/app
+    depends_on:
+      - redis
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+  worker:
+    build: .
+    command: celery -A worker.celery_app worker --loglevel=INFO
+    depends_on:
+      - redis
+README.md
+# Memoir-as-a-Service (Local Dev)
+
+### Run locally
+```bash
+docker-compose up --build
+Visit http://localhost:8080 to check if API is alive.
+To test the worker:
+docker exec -it memoir-service-worker-1 python -c "from worker.tasks import hello; hello.delay()"
+You should see Worker active! printed in the logs.
+
+---
+
+## 2) After confirming it runs
+
+- Add database (Postgres) and object storage (MinIO) to `docker-compose.yml` (you can reuse the previous blueprint block).
+- Add more routes and Celery tasks from the full pipeline spec.
+- Connect to GitHub:
+```bash
+git add .
+git commit -m "Initial MVP"
+git branch -M main
+git push -u origin main
+________________________________________
+3) Recommended extensions & tools
+•	VS Code extensions: Python, Docker, GitLens, REST Client.
+•	Testing endpoints: FastAPI docs UI.
+•	Optional local database viewer: DBeaver or TablePlus.
+________________________________________
+4) Next development targets
+•	Implement project creation & upload URLs.
+•	Integrate S3-compatible storage.
+•	Wire transcription → outline pipeline.
+•	Deploy staging environment (Railway.app, Fly.io, or AWS Lightsail).
+________________________________________
+5) Short sanity checklist
+☐	docker-compose up runs without errors.
+☐	API returns {status: ok}.
+☐	Celery worker receives hello.delay().
+☐	GitHub remote push works.
+When all boxes tick — your local AI memoir factory is alive.
+________________________________________
+6) Persistence upgrade — Postgres + MinIO (S3)
+A) Add services to docker-compose.yml
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: memoir
+      POSTGRES_USER: memoir
+      POSTGRES_PASSWORD: memoir
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+    ports: ["9000:9000","9001:9001"]
+    volumes:
+      - minio:/data
+  createbuckets:
+    image: minio/mc:latest
+    depends_on: [minio]
+    entrypoint: ["/bin/sh","-c"]
+    command: >
+      mc alias set local http://minio:9000 minio minio123 &&
+      mc mb -p local/memoir &&
+      mc anonymous set none local/memoir || true
+volumes:
+  pgdata:
+  minio:
+B) Add environment variables — create .env
+# API/Worker
+DATABASE_URL=postgresql+psycopg2://memoir:memoir@db:5432/memoir
+S3_ENDPOINT=http://minio:9000
+S3_REGION=us-east-1
+S3_ACCESS_KEY=minio
+S3_SECRET_KEY=minio123
+S3_BUCKET=memoir
+Update docker-compose.yml to pass these into api and worker:
+  api:
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - S3_ENDPOINT=${S3_ENDPOINT}
+      - S3_REGION=${S3_REGION}
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY}
+      - S3_SECRET_KEY=${S3_SECRET_KEY}
+      - S3_BUCKET=${S3_BUCKET}
+    env_file: [.env]
+  worker:
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - S3_ENDPOINT=${S3_ENDPOINT}
+      - S3_REGION=${S3_REGION}
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY}
+      - S3_SECRET_KEY=${S3_SECRET_KEY}
+      - S3_BUCKET=${S3_BUCKET}
+    env_file: [.env]
+C) Requirements update
+Append to requirements.txt (or ensure these are present):
+sqlalchemy==2.0.34
+alembic==1.13.2
+python-dotenv==1.0.1
+minio==7.2.7
+D) SQLAlchemy models (api/models.py)
+from sqlalchemy import Column, String, Text, Integer, TIMESTAMP, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import declarative_base, relationship
+import uuid, datetime
+
+Base = declarative_base()
+
+def gen_uuid():
+    return str(uuid.uuid4())
+
+class Project(Base):
+    __tablename__ = 'project'
+    id = Column(UUID(as_uuid=False), primary_key=True, default=gen_uuid)
+    title = Column(Text, nullable=False)
+    locale = Column(String, default='ro-RO', nullable=False)
+    status = Column(String, default='draft', nullable=False)
+    created_at = Column(TIMESTAMP, default=datetime.datetime.utcnow)
+
+class MediaAsset(Base):
+    __tablename__ = 'media_asset'
+    id = Column(UUID(as_uuid=False), primary_key=True, default=gen_uuid)
+    project_id = Column(UUID(as_uuid=False), ForeignKey('project.id', ondelete='CASCADE'))
+    kind = Column(String, nullable=False)  # audio|image|doc
+    original_name = Column(Text)
+    mime_type = Column(String)
+    storage_key = Column(Text, nullable=False)
+    duration_seconds = Column(Integer)
+    created_at = Column(TIMESTAMP, default=datetime.datetime.utcnow)
+
+    project = relationship('Project')
+E) DB session helper (api/db.py)
+import os
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from .models import Base
+
+DATABASE_URL = os.getenv('DATABASE_URL')
+engine = create_engine(DATABASE_URL)
+SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+def init_db():
+    Base.metadata.create_all(bind=engine)
+F) MinIO/S3 helper (api/s3.py)
+import os, datetime
+from minio import Minio
+from urllib.parse import quote
+
+endpoint = os.getenv('S3_ENDPOINT','http://minio:9000').replace('http://','').replace('https://','')
+client = Minio(
+    endpoint,
+    access_key=os.getenv('S3_ACCESS_KEY'),
+    secret_key=os.getenv('S3_SECRET_KEY'),
+    secure=os.getenv('S3_ENDPOINT','').startswith('https')
+)
+bucket = os.getenv('S3_BUCKET','memoir')
+
+# Ensure bucket exists (safe to call at startup)
+try:
+    if not client.bucket_exists(bucket):
+        client.make_bucket(bucket)
+except Exception:
+    pass
+
+def presign_put(key: str, expires_seconds: int = 3600) -> str:
+    return client.presigned_put_object(bucket, key, expires=expires_seconds)
+
+def presign_get(key: str, expires_seconds: int = 3600) -> str:
+    return client.presigned_get_object(bucket, key, expires=expires_seconds)
+G) Wire API routes (api/main.py)
+from fastapi import FastAPI, Depends, Form
+from pydantic import BaseModel
+import uuid, os
+from .db import SessionLocal, init_db
+from .models import Project, MediaAsset
+from .s3 import presign_put, presign_get
+
+app = FastAPI()
+
+@app.on_event("startup")
+def on_start():
+    init_db()
+
+@app.get("/")
+def root():
+    return {"status": "ok"}
+
+class UploadReq(BaseModel):
+    kind: str
+    mime_type: str
+    original_name: str | None = None
+
+@app.post('/v1/projects')
+def create_project(title: str = Form(...), locale: str = Form('ro-RO')):
+    db = SessionLocal()
+    p = Project(title=title, locale=locale)
+    db.add(p); db.commit(); db.refresh(p)
+    return {"project_id": p.id, "status": p.status}
+
+@app.post('/v1/projects/{pid}/upload-url')
+def upload_url(pid: str, req: UploadReq):
+    key = f"projects/{pid}/raw/{uuid.uuid4()}"
+    url = presign_put(key)
+    return {"key": key, "url": url}
+
+class IngestReq(BaseModel):
+    storage_key: str
+    kind: str
+    mime_type: str | None = None
+    original_name: str | None = None
+
+@app.post('/v1/projects/{pid}/ingest')
+def ingest(pid: str, body: IngestReq):
+    db = SessionLocal()
+    asset = MediaAsset(
+        project_id=pid,
+        kind=body.kind,
+        mime_type=body.mime_type,
+        original_name=body.original_name,
+        storage_key=body.storage_key,
+    )
+    db.add(asset); db.commit(); db.refresh(asset)
+    return {"media_id": asset.id}
+
+@app.get('/v1/artifacts/{key:path}/download-url')
+def download_url(key: str):
+    return {"url": presign_get(key)}
+H) Alembic (DB migrations)
+Initialize once inside the api container:
+docker compose exec api bash -lc "alembic init migrations"
+Edit alembic.ini to point to DATABASE_URL and create an initial migration:
+docker compose exec api bash -lc "alembic revision --autogenerate -m 'init' && alembic upgrade head"
+(You can skip Alembic for MVP by relying on Base.metadata.create_all, but migrations are safer.)
+I) Test the flow end-to-end
+1)	docker compose up --build
+2)	Create a project:
+curl -F title="Bunica Maria" http://localhost:8080/v1/projects
+3)	Get an upload URL:
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{"kind":"audio","mime_type":"audio/wav","original_name":"interview1.wav"}' \
+  http://localhost:8080/v1/projects/<PROJECT_ID>/upload-url
+4)	PUT the file to the returned URL (use curl -T file.wav "<SIGNED_URL>").
+5)	Ingest the asset (persist the record):
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{"storage_key":"projects/<PROJECT_ID>/raw/<UUID>","kind":"audio","mime_type":"audio/wav"}' \
+  http://localhost:8080/v1/projects/<PROJECT_ID>/ingest
+6)	Verify in MinIO console: http://localhost:9001 (user: minio, pass: minio123).
+J) Common gotchas
+•	If presigned_put_object fails, ensure bucket memoir exists (the createbuckets job should handle it).
+•	On Windows, use WSL2 for file permissions and Docker performance.
+•	If FastAPI can’t see .env, confirm env_file: [.env] is present and the file is at repo root.
+K) Next enhancements
+•	Add transcript and outline tables and routes.
+•	Add /v1/projects/{id}/generate to enqueue Celery chains.
+•	Introduce simple auth (Clerk/Auth0) and Stripe Checkout session.
+________________________________________
+7) Transcription → Outline pipeline (Celery stubs)
+A) Requirements
+Append to requirements.txt (if not present):
+python-multipart
+B) Models — add Transcript & Outline & Payment (api/models.py)
+from sqlalchemy import Column, String, Text, Integer, TIMESTAMP, ForeignKey, JSON, Boolean
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import declarative_base, relationship
+import uuid, datetime
+
+# ... keep existing Base, gen_uuid, Project, MediaAsset ...
+
+class Transcript(Base):
+    __tablename__ = 'transcript'
+    id = Column(UUID(as_uuid=False), primary_key=True, default=gen_uuid)
+    project_id = Column(UUID(as_uuid=False), ForeignKey('project.id', ondelete='CASCADE'))
+    media_id = Column(UUID(as_uuid=False), ForeignKey('media_asset.id', ondelete='SET NULL'))
+    text = Column(Text, nullable=False)
+    diarization = Column(JSON)
+    language = Column(String)
+    created_at = Column(TIMESTAMP, default=datetime.datetime.utcnow)
+
+class Outline(Base):
+    __tablename__ = 'outline'
+    id = Column(UUID(as_uuid=False), primary_key=True, default=gen_uuid)
+    project_id = Column(UUID(as_uuid=False), ForeignKey('project.id', ondelete='CASCADE'))
+    timeline = Column(JSON, nullable=False)   # list of {year, place, event}
+    chapters = Column(JSON, nullable=False)   # list of {title, summary, key_quotes, questions_to_fill}
+    style_voice = Column(Text)
+    created_at = Column(TIMESTAMP, default=datetime.datetime.utcnow)
+
+class Payment(Base):
+    __tablename__ = 'payment'
+    id = Column(UUID(as_uuid=False), primary_key=True, default=gen_uuid)
+    project_id = Column(UUID(as_uuid=False), ForeignKey('project.id', ondelete='CASCADE'))
+    provider = Column(String, default='stripe')
+    status = Column(String, nullable=False, default='pending')  # pending|paid|refunded|failed
+    amount_cents = Column(Integer, default=0)
+    currency = Column(String, default='EUR')
+    session_id = Column(String)   # Stripe checkout session id
+    created_at = Column(TIMESTAMP, default=datetime.datetime.utcnow)
+C) Worker tasks (worker/tasks.py)
+import os, json
+from .celery_app import celery_app
+
+# --- STUB: Replace with Whisper or your ASR provider ---
+@celery_app.task
+def transcribe_audio(project_id: str, media_key: str) -> dict:
+    # This is a stub that pretends to transcribe. Replace with real ASR.
+    transcript_text = f"(stub) Transcript for {media_key}."
+    return {"project_id": project_id, "text": transcript_text}
+
+# --- STUB: Replace with LLM call for structured outline ---
+@celery_app.task
+def outline_from_transcript(project_id: str, transcript_text: str) -> dict:
+    outline = {
+        "timeline": [{"year": 1960, "place": "Satul", "event": "Copilărie"}],
+        "chapters": [
+            {"title": "Anii mici", "summary": "Primele amintiri", "key_quotes": [], "questions_to_fill": []}
+        ],
+        "style_voice": "cald, povestit la persoana I"
+    }
+    return {"project_id": project_id, "outline": outline}
+D) API route to kick off the chain (api/main.py)
+from fastapi import FastAPI, Depends, Form, Header, HTTPException
+from pydantic import BaseModel
+import uuid, os
+from .db import SessionLocal, init_db
+from .models import Project, MediaAsset, Transcript, Outline
+from .s3 import presign_put, presign_get
+from worker.tasks import transcribe_audio, outline_from_transcript
+
+API_KEY = os.getenv('API_KEY')
+
+def require_api_key(x_api_key: str | None = Header(default=None)):
+    if API_KEY and x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+@app.post('/v1/projects/{pid}/generate')
+async def generate(pid: str, deps: None = Depends(require_api_key)):
+    # Find the latest audio asset for this project (simplest heuristic)
+    db = SessionLocal()
+    asset = db.query(MediaAsset).filter_by(project_id=pid, kind='audio').order_by(MediaAsset.created_at.desc()).first()
+    if not asset:
+        raise HTTPException(status_code=400, detail='No audio uploaded')
+
+    # Kick off Celery chain: transcribe -> outline
+    t = transcribe_audio.s(pid, asset.storage_key) | outline_from_transcript.s()
+    async_result = t.apply_async()
+    return {"task_id": async_result.id, "status": "queued"}
+Note: The outline task receives the previous result. Our stub returns {project_id, text} and {project_id, outline}. In a real build, you’d persist Transcript and Outline rows inside those tasks.
+E) Persisting results (optional now)
+Inside task bodies, after you have transcript_text or outline, open a DB session and insert rows into Transcript/Outline using SessionLocal.
+________________________________________
+8) Payments: Stripe Checkout + webhook
+A) Requirements & .env
+Append to requirements.txt:
+stripe
+Add to .env (replace with your Stripe test keys/prices):
+STRIPE_SECRET=sk_test_xxx
+STRIPE_PRICE_STARTER=price_xxx   # e.g., Starter €149
+STRIPE_SUCCESS_URL=http://localhost:8080/success
+STRIPE_CANCEL_URL=http://localhost:8080/cancel
+WEBHOOK_SECRET=whsec_xxx
+B) Simple Checkout session (api/payments.py)
+import os, stripe
+from fastapi import APIRouter, HTTPException
+
+router = APIRouter(prefix="/v1/payments")
+stripe.api_key = os.getenv('STRIPE_SECRET')
+
+@router.post('/checkout-session')
+async def create_session(project_id: str):
+    try:
+        session = stripe.checkout.Session.create(
+            mode='payment',
+            line_items=[{"price": os.getenv('STRIPE_PRICE_STARTER'), "quantity": 1}],
+            success_url=os.getenv('STRIPE_SUCCESS_URL'),
+            cancel_url=os.getenv('STRIPE_CANCEL_URL'),
+            metadata={"project_id": project_id},
+        )
+        return {"id": session.id, "url": session.url}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+C) Webhook handler (api/webhooks.py)
+import os, stripe
+from fastapi import APIRouter, Request, HTTPException
+from .db import SessionLocal
+from .models import Payment
+
+router = APIRouter(prefix="/v1/webhooks")
+
+@router.post('/stripe')
+async def stripe_webhook(request: Request):
+    payload = await request.body()
+    sig_header = request.headers.get('stripe-signature')
+    try:
+        event = stripe.Webhook.construct_event(payload, sig_header, os.getenv('WEBHOOK_SECRET'))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Webhook error: {e}")
+
+    if event['type'] == 'checkout.session.completed':
+        data = event['data']['object']
+        db = SessionLocal()
+        p = Payment(
+            project_id=data['metadata'].get('project_id'),
+            provider='stripe',
+            status='paid' if data.get('payment_status') == 'paid' else 'pending',
+            amount_cents=data.get('amount_total', 0),
+            currency=data.get('currency', 'eur').upper(),
+            session_id=data.get('id')
+        )
+        db.add(p); db.commit()
+    return {"received": True}
+D) Mount routers in api/main.py
+from api.payments import router as payments_router
+from api.webhooks import router as webhooks_router
+
+app.include_router(payments_router)
+app.include_router(webhooks_router)
+E) Expose webhook (ngrok or Stripe CLI)
+During local dev, forward Stripe events to http://localhost:8080/v1/webhooks/stripe using Stripe CLI:
+stripe listen --forward-to localhost:8080/v1/webhooks/stripe --events checkout.session.completed
+________________________________________
+9) Auth: lightweight API key
+A) .env
+API_KEY=dev-secret-key
+B) Usage
+Send header X-API-Key: dev-secret-key when calling protected endpoints like /v1/projects/{pid}/generate.
+________________________________________
+10) Mini end-to-end test script
+# 1) Up services
+docker compose up --build -d
+
+# 2) Create project
+PID=$(curl -s -F title="Test" http://localhost:8080/v1/projects | jq -r .project_id)
+
+# 3) Get upload URL and upload an audio file
+URL=$(curl -s -X POST -H 'Content-Type: application/json' \
+  -d '{"kind":"audio","mime_type":"audio/wav"}' \
+  http://localhost:8080/v1/projects/'$PID'/upload-url | jq -r .url)
+
+curl -T sample.wav "$URL"
+
+# 4) Ingest
+curl -s -X POST -H 'Content-Type: application/json' \
+  -d '{"storage_key":"projects/'$PID'/raw/<uuid-from-url>","kind":"audio","mime_type":"audio/wav"}' \
+  http://localhost:8080/v1/projects/$PID/ingest
+
+# 5) Kick off generate (with API key)
+curl -H 'X-API-Key: dev-secret-key' -X POST http://localhost:8080/v1/projects/$PID/generate
+
+# 6) Create a Stripe Checkout session
+curl -X POST http://localhost:8080/v1/payments/checkout-session?project_id=$PID
+Replace <uuid-from-url> with the key you received earlier. For a real ASR/LLM, swap the stubbed tasks with actual calls.
+________________________________________
+11) Real ASR (Whisper‑class) integration
+A) Requirements
+Append to requirements.txt:
+faster-whisper==1.0.3
+ffmpeg-python==0.2.0
+Docker note: add FFmpeg to the image.
+Dockerfile (add before pip install or after — order shown for clarity)
+RUN apt-get update && apt-get install -y ffmpeg && rm -rf /var/lib/apt/lists/*
+B) Env
+ASR_MODEL_SIZE=small  # tiny|base|small|medium|large-v3 (GPU? pick medium)
+C) Task: worker/tasks.py (replace stub)
+import os, tempfile, boto3
+from faster_whisper import WhisperModel
+from minio import Minio
+
+S3_ENDPOINT = os.getenv('S3_ENDPOINT','http://minio:9000').replace('http://','').replace('https://','')
+S3_SECURE = os.getenv('S3_ENDPOINT','').startswith('https')
+S3_BUCKET = os.getenv('S3_BUCKET','memoir')
+minio_client = Minio(S3_ENDPOINT, os.getenv('S3_ACCESS_KEY'), os.getenv('S3_SECRET_KEY'), secure=S3_SECURE)
+
+ASR_MODEL_SIZE = os.getenv('ASR_MODEL_SIZE','small')
+model = WhisperModel(ASR_MODEL_SIZE, device="cpu", compute_type="int8")  # set device="cuda" if GPU
+
+from .celery_app import celery_app
+
+@celery_app.task
+def transcribe_audio(project_id: str, media_key: str) -> dict:
+    # 1) Download audio from MinIO to temp file
+    with tempfile.NamedTemporaryFile(suffix='.wav', delete=True) as tmp:
+        minio_client.fget_object(S3_BUCKET, media_key, tmp.name)
+        # 2) Run ASR
+        segments, info = model.transcribe(tmp.name, vad_filter=True)
+        text = " ".join([seg.text.strip() for seg in segments])
+    return {"project_id": project_id, "text": text}
+If you expect long recordings, consider device="cuda", compute_type="float16" for speed.
+________________________________________
+12) JSON‑first outline with schema enforcement
+A) Requirements
+Append to requirements.txt:
+jsonschema==4.23.0
+B) Env (LLM‑agnostic)
+LLM_PROVIDER=openai         # or other provider id you implement
+LLM_API_KEY=sk_...
+LLM_MODEL=gpt-4o-mini       # pick your default model
+C) Prompt (saved in repo under prompts/outline.md)
+SYSTEM: You are a careful biographer. Output strictly valid JSON ONLY matching this schema:
+{
+  "timeline": [{"year": integer, "place": string, "event": string}],
+  "chapters": [{"title": string, "summary": string, "key_quotes": [string], "questions_to_fill": [string]}],
+  "style_voice": string
+}
+USER: Create the outline from the diarized interview transcript below. Preserve the narrator’s Romanian voice; do not invent facts.
+<TRANSCRIPT>
+D) Helper: api/llm.py
+import os, json, time
+from jsonschema import validate, ValidationError
+
+OUTLINE_SCHEMA = {
+  "type": "object",
+  "properties": {
+    "timeline": {"type": "array", "items": {"type":"object","properties":{
+      "year":{"type":"integer"},"place":{"type":"string"},"event":{"type":"string"}
+    },"required":["year","place","event"]}},
+    "chapters": {"type": "array", "items": {"type":"object","properties":{
+      "title":{"type":"string"},"summary":{"type":"string"},
+      "key_quotes":{"type":"array","items":{"type":"string"}},
+      "questions_to_fill":{"type":"array","items":{"type":"string"}}
+    },"required":["title","summary","key_quotes","questions_to_fill"]}},
+    "style_voice": {"type":"string"}
+  },
+  "required": ["timeline","chapters","style_voice"]
+}
+
+# Minimal OpenAI-style client; swap if using another LLM
+def llm_complete_outline(transcript: str) -> str:
+    provider = os.getenv('LLM_PROVIDER','openai')
+    if provider == 'openai':
+        from openai import OpenAI
+        client = OpenAI(api_key=os.getenv('LLM_API_KEY'))
+        system = (
+            "You are a careful biographer. Output strictly valid JSON ONLY matching this schema:"
+            " {\"timeline\":[{\"year\":integer,\"place\":string,\"event\":string}],"
+            " \"chapters\":[{\"title\":string,\"summary\":string,\"key_quotes\":[string],\"questions_to_fill\":[string]}],"
+            " \"style_voice\":string }"
+        )
+        user = (
+            "Create the outline from the diarized interview transcript below. Preserve the narrator’s Romanian voice;"
+            " do not invent facts.
+" + transcript
+        )
+        # Use Responses API or chat.completions depending on sdk version
+        try:
+            resp = client.chat.completions.create(
+                model=os.getenv('LLM_MODEL','gpt-4o-mini'),
+                messages=[{"role":"system","content":system},{"role":"user","content":user}],
+                temperature=0.2
+            )
+            return resp.choices[0].message.content
+        except Exception as e:
+            raise e
+    else:
+        raise RuntimeError(f"LLM provider {provider} not implemented")
+
+def robust_outline_json(transcript: str, retries: int = 2) -> dict:
+    last_err = None
+    for _ in range(retries+1):
+        text = llm_complete_outline(transcript)
+        try:
+            data = json.loads(text)
+            validate(instance=data, schema=OUTLINE_SCHEMA)
+            return data
+        except (json.JSONDecodeError, ValidationError) as e:
+            last_err = e
+            # attempt simple JSON repair: strip md fences, code-blocks
+            text = text.strip().strip('`')
+            try:
+                data = json.loads(text)
+                validate(instance=data, schema=OUTLINE_SCHEMA)
+                return data
+            except Exception:
+                time.sleep(0.5)
+                continue
+    raise ValueError(f"Outline JSON invalid after retries: {last_err}")
+E) Task: outline_from_transcript (replace stub)
+from .celery_app import celery_app
+from api.llm import robust_outline_json
+
+@celery_app.task
+def outline_from_transcript(prev: dict) -> dict:
+    project_id = prev["project_id"]
+    transcript_text = prev["text"]
+    outline = robust_outline_json(transcript_text)
+    return {"project_id": project_id, "outline": outline, "text": transcript_text}
+Persisting Transcript/Outline rows can be added here using SessionLocal() if desired.
+________________________________________
+13) PDF & EPUB rendering from Markdown
+A) Requirements
+Append to requirements.txt:
+markdown-it-py==3.0.0
+WeasyPrint==62.0
+EbookLib==0.18
+beautifulsoup4==4.12.3
+B) Simple chapter drafting (LLM) to produce Markdown
+Add to api/llm.py:
+def draft_chapter_markdown(chapter_summary: str, style_voice: str) -> str:
+    from openai import OpenAI
+    client = OpenAI(api_key=os.getenv('LLM_API_KEY'))
+    system = (
+        "Expand the given chapter summary into 700–900 words in first person Romanian,"
+        " respecting this voice description: " + style_voice + "."
+        " Use Markdown with H1/H2 headings and short paragraphs. No extra commentary."
+    )
+    user = chapter_summary
+    resp = client.chat.completions.create(
+        model=os.getenv('LLM_MODEL','gpt-4o-mini'),
+        messages=[{"role":"system","content":system},{"role":"user","content":user}],
+        temperature=0.5
+    )
+    return resp.choices[0].message.content
+C) Worker tasks: draft_chapters, layout_pdf, layout_epub
+from markdown_it import MarkdownIt
+from weasyprint import HTML, CSS
+from ebooklib import epub
+from bs4 import BeautifulSoup
+from minio import Minio
+import tempfile, os, io, json, uuid
+from api.llm import draft_chapter_markdown
+
+md = MarkdownIt()
+
+@celery_app.task
+def draft_chapters(prev: dict) -> dict:
+    project_id = prev['project_id']
+    outline = prev['outline']
+    chapters = []
+    for ch in outline['chapters']:
+        md_text = draft_chapter_markdown(ch['summary'], outline['style_voice'])
+        chapters.append({"title": ch['title'], "markdown": md_text})
+    return {"project_id": project_id, "outline": outline, "chapters": chapters}
+
+CSS_TEXT = """
+@page { size: A5; margin: 20mm; }
+body { font-family: serif; line-height: 1.5; font-size: 11pt; }
+h1, h2 { page-break-after: avoid; }
+hr { border: none; border-top: 1px solid #999; margin: 1em 0; }
+.chapter-title { font-size: 18pt; font-weight: 700; margin-top: 1.2em; }
+"""
+
+def _chapters_to_html(chapters):
+    html = ["<html><head><meta charset='utf-8'></head><body>"]
+    for ch in chapters:
+        html.append(f"<h1 class='chapter-title'>{ch['title']}</h1>")
+        html.append(md.render(ch['markdown']))
+    html.append("</body></html>")
+    return "".join(html)
+
+@celery_app.task
+def layout_pdf(prev: dict) -> dict:
+    project_id = prev['project_id']
+    chapters = prev['chapters']
+    html = _chapters_to_html(chapters)
+    css = CSS(string=CSS_TEXT)
+    with tempfile.NamedTemporaryFile(suffix='.pdf', delete=True) as tmp:
+        HTML(string=html).write_pdf(tmp.name, stylesheets=[css])
+        out_key = f"projects/{project_id}/artifacts/book_v1.pdf"
+        minio_client.fput_object(S3_BUCKET, out_key, tmp.name)
+    prev['pdf_key'] = out_key
+    return prev
+
+@celery_app.task
+def layout_epub(prev: dict) -> dict:
+    project_id = prev['project_id']
+    chapters = prev['chapters']
+    book = epub.EpubBook()
+    book.set_identifier(str(uuid.uuid4()))
+    book.set_title('Memoir')
+    book.set_language('ro')
+    epub_chapters = []
+    for ch in chapters:
+        c = epub.EpubHtml(title=ch['title'], file_name=f"{uuid.uuid4()}.xhtml", lang='ro')
+        c.content = md.render(ch['markdown'])
+        book.add_item(c)
+        epub_chapters.append(c)
+    book.toc = tuple(epub_chapters)
+    book.add_item(epub.EpubNavi())
+    book.add_item(epub.EpubNav())
+    book.spine = ['nav'] + epub_chapters
+    with tempfile.NamedTemporaryFile(suffix='.epub', delete=True) as tmp:
+        epub.write_epub(tmp.name, book)
+        out_key = f"projects/{project_id}/artifacts/book_v1.epub"
+        minio_client.fput_object(S3_BUCKET, out_key, tmp.name)
+    prev['epub_key'] = out_key
+    return prev
+D) API: trigger full chain
+Update /v1/projects/{pid}/generate in api/main.py:
+from celery import chain, group
+from worker.tasks import transcribe_audio, outline_from_transcript, draft_chapters, layout_pdf, layout_epub
+
+@app.post('/v1/projects/{pid}/generate')
+async def generate(pid: str, deps: None = Depends(require_api_key)):
+    db = SessionLocal()
+    asset = db.query(MediaAsset).filter_by(project_id=pid, kind='audio').order_by(MediaAsset.created_at.desc()).first()
+    if not asset:
+        raise HTTPException(status_code=400, detail='No audio uploaded')
+    flow = chain(
+        transcribe_audio.s(pid, asset.storage_key) |
+        outline_from_transcript.s() |
+        draft_chapters.s() |
+        (layout_pdf.s() | layout_epub.s())
+    )
+    result = flow.apply_async()
+    return {"task_id": result.id, "status": "queued"}
+E) List artifacts API (if not added yet)
+from fastapi import HTTPException
+from minio import S3Error
+
+@app.get('/v1/projects/{pid}/artifacts')
+async def list_artifacts(pid: str):
+    try:
+        objs = minio_client.list_objects(S3_BUCKET, prefix=f"projects/{pid}/artifacts/", recursive=True)
+        return [{"key": o.object_name, "size": o.size, "last_modified": o.last_modified.isoformat()} for o in objs]
+    except S3Error as e:
+        raise HTTPException(status_code=400, detail=str(e))
+F) Smoke test
+1)	docker compose build --no-cache && docker compose up
+2)	Upload audio → ingest as before.
+3)	POST /v1/projects/{pid}/generate with header X-API-Key.
+4)	Poll GET /v1/projects/{pid}/artifacts → expect book_v1.pdf and book_v1.epub.
+5)	GET /v1/artifacts/<key>/download-url to fetch.
+If WeasyPrint complains about fonts, install fonts-dejavu-core in the Dockerfile or provide your own webfonts.
+________________________________________
+14) Operational notes
+•	For GPU servers, set device="cuda" in WhisperModel and mount NVIDIA runtime.
+•	Consider chunking >1h audio and parallelizing transcribe_audio.
+•	Add human review checkpoint between draft_chapters and layout_* (admin queue).
+•	Persist Artifact rows so you can list versions and checksums.
